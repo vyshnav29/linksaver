@@ -1,0 +1,330 @@
+package com.vyshnav.linksaver
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.MediaStore
+import android.widget.Toast
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class DownloadService : Service() {
+
+    companion object {
+        const val EXTRA_URL = "url"
+        const val EXTRA_UPDATE = "update"
+        private const val CH_PROGRESS = "progress"
+        private const val CH_DONE = "done"
+        private const val FG_ID = 1
+        private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+
+        @Volatile private var initialised = false
+        private val notifIds = AtomicInteger(100)
+
+        /** Live status lines for the main screen. */
+        val log = mutableListOf<String>()
+        var onLog: ((String) -> Unit)? = null
+
+        fun start(ctx: Context, url: String) {
+            val i = Intent(ctx, DownloadService::class.java).putExtra(EXTRA_URL, url)
+            ctx.startForegroundService(i)
+        }
+
+        fun updateEngine(ctx: Context) {
+            val i = Intent(ctx, DownloadService::class.java).putExtra(EXTRA_UPDATE, true)
+            ctx.startForegroundService(i)
+        }
+    }
+
+    private val worker = Executors.newSingleThreadExecutor()
+    private val pending = AtomicInteger(0)
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var nm: NotificationManager
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CH_PROGRESS, "Downloading", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_DONE, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(FG_ID, progressNotif("Starting…", -1), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        val url = intent?.getStringExtra(EXTRA_URL)
+        val update = intent?.getBooleanExtra(EXTRA_UPDATE, false) == true
+        if (url == null && !update) { stopIfIdle(); return START_NOT_STICKY }
+        pending.incrementAndGet()
+        worker.execute {
+            try {
+                ensureEngine()
+                if (update) runUpdate() else download(url!!)
+            } catch (t: Throwable) {
+                val msg = friendlyError(t)
+                say("Failed: $msg")
+                doneNotif("Download failed", msg, null)
+            } finally {
+                if (pending.decrementAndGet() == 0) main.post { stopIfIdle() }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun stopIfIdle() {
+        if (pending.get() == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    // ---------- engine ----------
+
+    private fun ensureEngine() {
+        if (initialised) return
+        progress("Preparing downloader (first time takes ~20s)…", -1)
+        YoutubeDL.getInstance().init(applicationContext)
+        FFmpeg.getInstance().init(applicationContext)
+        initialised = true
+        // Instagram/X change often; refresh yt-dlp at most once a day.
+        val prefs = getSharedPreferences("app", MODE_PRIVATE)
+        val last = prefs.getLong("lastUpdate", 0)
+        if (System.currentTimeMillis() - last > 24L * 3600 * 1000) {
+            try {
+                progress("Updating downloader…", -1)
+                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                prefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+            } catch (_: Throwable) { /* offline or rate limited: keep going */ }
+        }
+    }
+
+    private fun runUpdate() {
+        progress("Updating downloader…", -1)
+        val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+        getSharedPreferences("app", MODE_PRIVATE).edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+        val ver = YoutubeDL.getInstance().version(applicationContext)
+        say("Engine: ${status ?: "done"} (yt-dlp $ver)")
+        toast("Downloader is up to date ($ver)")
+    }
+
+    // ---------- download ----------
+
+    private fun download(rawUrl: String) {
+        val url = Links.normalize(rawUrl)
+        say("Link: $url")
+        val dir = File(cacheDir, "dl/${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val tweetId = Links.tweetId(url)
+            var needYtdlp = true
+            if (tweetId != null) {
+                // Photos aren't handled by yt-dlp, so grab them in original size from the tweet's data.
+                needYtdlp = grabTweetPhotos(tweetId, dir)
+            }
+            if (needYtdlp) {
+                try {
+                    runYtdlp(url, dir)
+                } catch (e: Exception) {
+                    if (mediaFiles(dir).isEmpty()) throw e
+                }
+            }
+            val files = mediaFiles(dir)
+            if (files.isEmpty()) throw IllegalStateException("Nothing to download in that post")
+            var lastUri: Uri? = null
+            var lastMime: String? = null
+            files.forEach { f ->
+                val (uri, mime) = saveToGallery(f)
+                lastUri = uri; lastMime = mime
+                say("Saved ${f.name} (${f.length() / 1024} KB)")
+            }
+            val title = if (files.size == 1) "Saved to gallery" else "Saved ${files.size} files to gallery"
+            doneNotif(title, "Tap to open", lastUri?.let { u -> Intent(Intent.ACTION_VIEW).setDataAndType(u, lastMime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
+            toast(title)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** Returns true if the tweet also has video(s) that yt-dlp should fetch. */
+    private fun grabTweetPhotos(id: String, dir: File): Boolean {
+        return try {
+            progress("Reading post…", -1)
+            val json = JSONObject(httpText("https://api.fxtwitter.com/status/$id"))
+            val media = json.optJSONObject("tweet")?.optJSONObject("media") ?: return true
+            val photos = media.optJSONArray("photos")
+            if (photos != null) {
+                for (i in 0 until photos.length()) {
+                    val p = photos.getJSONObject(i).optString("url")
+                    if (p.isBlank()) continue
+                    val base = p.substringBefore('?')
+                    val ext = base.substringAfterLast('.', "jpg")
+                    progress("Downloading photo ${i + 1}/${photos.length()}…", -1)
+                    httpToFile("$base?name=orig", File(dir, "x_${id}_${i + 1}.$ext"))
+                }
+            }
+            val videos = media.optJSONArray("videos")
+            videos != null && videos.length() > 0
+        } catch (_: Exception) {
+            true // fall back to yt-dlp
+        }
+    }
+
+    private fun runYtdlp(url: String, dir: File) {
+        val req = YoutubeDLRequest(url).apply {
+            addOption("-f", "bv*+ba/b")                       // best video + best audio, else best single file
+            addOption("-S", "res,fps,br")                     // prefer highest resolution, then bitrate
+            addOption("--merge-output-format", "mp4")
+            addOption("--no-mtime")
+            addOption("--no-part")
+            addOption("--restrict-filenames")
+            addOption("-o", dir.absolutePath + "/%(extractor_key)s_%(id)s_%(playlist_index|0)s.%(ext)s")
+        }
+        var lastPct = -10f
+        YoutubeDL.getInstance().execute(req, processId = null, callback = { pct, _, _ ->
+            if (pct - lastPct >= 2f || pct >= 100f) {
+                lastPct = pct
+                progress("Downloading… ${pct.toInt()}%", pct.toInt())
+            }
+        })
+    }
+
+    private fun mediaFiles(dir: File): List<File> =
+        dir.listFiles()?.filter {
+            it.isFile && it.length() > 0 &&
+                it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif")
+        }?.sortedBy { it.name } ?: emptyList()
+
+    // ---------- saving ----------
+
+    private fun saveToGallery(f: File): Pair<Uri, String> {
+        val ext = f.extension.lowercase()
+        val mime = when (ext) {
+            "mp4", "mov" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            else -> "image/jpeg"
+        }
+        val (collection, folder) = when {
+            mime.startsWith("video") -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_MOVIES
+            mime.startsWith("image") -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_PICTURES
+            else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) to Environment.DIRECTORY_DOWNLOADS
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/LinkSaver")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(collection, values) ?: throw IllegalStateException("Couldn't save to gallery")
+        contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
+        return uri to mime
+    }
+
+    // ---------- http ----------
+
+    private fun open(url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            setRequestProperty("User-Agent", UA)
+            connectTimeout = 15000
+            readTimeout = 30000
+            instanceFollowRedirects = true
+        }
+
+    private fun httpText(url: String): String {
+        val c = open(url)
+        try {
+            if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
+            return c.inputStream.bufferedReader().readText()
+        } finally { c.disconnect() }
+    }
+
+    private fun httpToFile(url: String, dest: File) {
+        val c = open(url)
+        try {
+            if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
+            c.inputStream.use { inp -> dest.outputStream().use { inp.copyTo(it) } }
+        } finally { c.disconnect() }
+    }
+
+    // ---------- ui helpers ----------
+
+    private fun friendlyError(t: Throwable): String {
+        val raw = (t.message ?: t.javaClass.simpleName).lines().map { it.trim() }.lastOrNull { it.startsWith("ERROR") } ?: (t.message ?: "Unknown error")
+        val m = raw.lowercase()
+        return when {
+            "login" in m || "cookies" in m || "rate-limit" in m || "private" in m ->
+                "This post needs an Instagram login (private account or Instagram is limiting). Public posts usually work — try again later."
+            "no video" in m -> "No video found in that post."
+            "unable to resolve host" in m || "network" in m -> "No internet connection."
+            else -> raw.removePrefix("ERROR:").trim().take(300)
+        }
+    }
+
+    private fun say(line: String) {
+        main.post {
+            log.add(0, line)
+            if (log.size > 50) log.removeAt(log.size - 1)
+            onLog?.invoke(line)
+        }
+    }
+
+    private fun toast(msg: String) = main.post { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() }
+
+    private fun openAppIntent(): PendingIntent =
+        PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+
+    private fun progressNotif(text: String, pct: Int): Notification =
+        Notification.Builder(this, CH_PROGRESS)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("LinkSaver")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openAppIntent())
+            .apply { if (pct >= 0) setProgress(100, pct, false) else setProgress(0, 0, true) }
+            .build()
+
+    private fun progress(text: String, pct: Int) {
+        nm.notify(FG_ID, progressNotif(text, pct))
+    }
+
+    private fun doneNotif(title: String, text: String, tap: Intent?) {
+        val pi = if (tap != null)
+            PendingIntent.getActivity(this, notifIds.get(), tap, PendingIntent.FLAG_IMMUTABLE)
+        else openAppIntent()
+        val n = Notification.Builder(this, CH_DONE)
+            .setSmallIcon(if (tap != null) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(notifIds.getAndIncrement(), n)
+    }
+}
