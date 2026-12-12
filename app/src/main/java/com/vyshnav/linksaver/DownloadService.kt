@@ -130,7 +130,8 @@ class DownloadService : Service() {
     // ---------- download ----------
 
     private fun download(rawUrl: String) {
-        val url = Links.normalize(rawUrl)
+        var url = Links.normalize(rawUrl)
+        if (url.contains("instagram.com/share/", ignoreCase = true)) url = try { resolveRedirect(url) } catch (_: Exception) { url }
         say("Link: $url")
         val dir = File(cacheDir, "dl/${System.currentTimeMillis()}").apply { mkdirs() }
         try {
@@ -143,9 +144,11 @@ class DownloadService : Service() {
                 needYtdlp = grabTweetPhotos(tweetId, dir)
             } else if (igCode != null) {
                 progress("Reading post…", -1)
-                var items = try { ytdlpItems(url) } catch (e: Exception) { say("Post info (yt-dlp) failed: ${friendlyError(e)}"); emptyList() }
-                if (items.none { !it.isVideo && it.url.isNotBlank() } && items.none { it.isVideo }) {
-                    items = try { igItems(igCode) } catch (e: Exception) { say("Post info (direct) failed: ${e.message}"); emptyList() }
+                val postUrl = "https://www.instagram.com/p/$igCode/"
+                var items = try { ytdlpItems(postUrl) } catch (e: Exception) { say("Post info (yt-dlp) failed: ${friendlyError(e)}"); emptyList() }
+                if (items.none { !it.isVideo }) {
+                    val direct = try { igItems(igCode) } catch (e: Exception) { emptyList() }
+                    if (direct.any { !it.isVideo } || items.isEmpty()) items = direct
                 }
                 say("Found ${items.count { !it.isVideo }} photo(s), ${items.count { it.isVideo }} video(s)")
                 if (items.isNotEmpty()) {
@@ -162,7 +165,7 @@ class DownloadService : Service() {
             }
             if (needYtdlp) {
                 try {
-                    runYtdlp(url, dir)
+                    runYtdlp(if (igCode != null) "https://www.instagram.com/p/$igCode/" else url, dir)
                 } catch (e: Exception) {
                     // Fallback: the post's own video links (good quality, sometimes not the very highest).
                     igVideoFallback.forEachIndexed { i, v ->
@@ -239,7 +242,7 @@ class DownloadService : Service() {
     private fun mediaFiles(dir: File): List<File> =
         dir.listFiles()?.filter {
             it.isFile && it.length() > 0 &&
-                it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif")
+                it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif")
         }?.sortedBy { it.name } ?: emptyList()
 
     // ---------- instagram ----------
@@ -277,7 +280,7 @@ class DownloadService : Service() {
         return nodes.mapNotNull { e ->
             val formats = e.optJSONArray("formats")
             val hasVideo = (formats != null && (0 until formats.length()).any {
-                val f = formats.getJSONObject(it); f.optString("vcodec") != "none" || f.has("height")
+                val f = formats.getJSONObject(it); f.optString("vcodec", "none") != "none" || f.optInt("height", 0) > 0
             }) || e.optString("url").contains(".mp4")
             if (hasVideo) IgItem(true, "")
             else {
@@ -369,6 +372,8 @@ class DownloadService : Service() {
             "png" -> "image/png"
             "webp" -> "image/webp"
             "gif" -> "image/gif"
+            "heic" -> "image/heic"
+            "avif" -> "image/avif"
             else -> "image/jpeg"
         }
         val (collection, folder) = when {
@@ -399,6 +404,11 @@ class DownloadService : Service() {
             readTimeout = 30000
             instanceFollowRedirects = true
         }
+
+    private fun resolveRedirect(url: String): String {
+        val c = open(url, IG_UA)
+        try { c.responseCode; return c.url.toString() } finally { c.disconnect() }
+    }
 
     private fun httpText(url: String, ua: String = UA): String {
         val c = open(url, ua)
