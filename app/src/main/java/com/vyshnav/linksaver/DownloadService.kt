@@ -142,7 +142,12 @@ class DownloadService : Service() {
             if (tweetId != null) {
                 needYtdlp = grabTweetPhotos(tweetId, dir)
             } else if (igCode != null) {
-                val items = try { progress("Reading post…", -1); igItems(igCode) } catch (_: Exception) { emptyList() }
+                progress("Reading post…", -1)
+                var items = try { ytdlpItems(url) } catch (e: Exception) { say("Post info (yt-dlp) failed: ${friendlyError(e)}"); emptyList() }
+                if (items.none { !it.isVideo && it.url.isNotBlank() } && items.none { it.isVideo }) {
+                    items = try { igItems(igCode) } catch (e: Exception) { say("Post info (direct) failed: ${e.message}"); emptyList() }
+                }
+                say("Found ${items.count { !it.isVideo }} photo(s), ${items.count { it.isVideo }} video(s)")
                 if (items.isNotEmpty()) {
                     val photos = items.filter { !it.isVideo }
                     photos.forEachIndexed { i, p ->
@@ -217,6 +222,8 @@ class DownloadService : Service() {
             addOption("--merge-output-format", "mp4")
             addOption("--no-mtime")
             addOption("--no-part")
+            addOption("--ignore-no-formats-error")   // carousel photo slides have no video: skip them
+            addOption("-i")
             addOption("--restrict-filenames")
             addOption("-o", dir.absolutePath + "/%(extractor_key)s_%(id)s_%(playlist_index|0)s.%(ext)s")
         }
@@ -251,6 +258,39 @@ class DownloadService : Service() {
         return nodes.mapNotNull { n ->
             if (n.optBoolean("is_video")) IgItem(true, n.optString("video_url"))
             else bestIgImage(n)?.let { IgItem(false, it) }
+        }
+    }
+
+    /** Asks yt-dlp for the post's details (it keeps up with Instagram changes) and lists every slide. */
+    private fun ytdlpItems(url: String): List<IgItem> {
+        val req = YoutubeDLRequest(url).apply {
+            addOption("-J")
+            addOption("--ignore-no-formats-error")
+            addOption("-i")
+        }
+        val out = YoutubeDL.getInstance().execute(req).out
+        val root = JSONObject(out.substring(out.indexOf('{')))
+        val entries = root.optJSONArray("entries")
+        val nodes = if (entries != null && entries.length() > 0)
+            (0 until entries.length()).mapNotNull { entries.optJSONObject(it) }
+        else listOf(root)
+        return nodes.mapNotNull { e ->
+            val formats = e.optJSONArray("formats")
+            val hasVideo = (formats != null && (0 until formats.length()).any {
+                val f = formats.getJSONObject(it); f.optString("vcodec") != "none" || f.has("height")
+            }) || e.optString("url").contains(".mp4")
+            if (hasVideo) IgItem(true, "")
+            else {
+                // Photo slide: pick the largest image candidate.
+                val th = e.optJSONArray("thumbnails") ?: return@mapNotNull e.optString("thumbnail").takeIf { it.isNotBlank() }?.let { IgItem(false, it) }
+                var best: String? = null; var bestPx = -1L
+                for (i in 0 until th.length()) {
+                    val t = th.getJSONObject(i)
+                    val px = t.optLong("width", 0) * t.optLong("height", 0)
+                    if (px >= bestPx && t.optString("url").isNotBlank()) { bestPx = px; best = t.optString("url") }
+                }
+                (best ?: e.optString("thumbnail")).takeIf { it.isNotBlank() }?.let { IgItem(false, it) }
+            }
         }
     }
 
@@ -308,7 +348,7 @@ class DownloadService : Service() {
             if (media != null) return media
         }
         // Last resort: the single image shown in the embed, largest srcset entry.
-        val img = Regex("class=\"EmbeddedMediaImage\"[^>]*").find(html)?.value ?: return null
+        val img = Regex("<img[^>]*EmbeddedMediaImage[^>]*>").find(html)?.value ?: return null
         val srcset = Regex("srcset=\"([^\"]+)\"").find(img)?.groupValues?.get(1)
         val src = srcset?.split(",")?.map { it.trim().split(" ") }
             ?.maxByOrNull { it.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0 }?.firstOrNull()
