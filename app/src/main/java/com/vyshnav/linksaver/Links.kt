@@ -22,4 +22,8 @@ object Links {
         url.replace(Regex("""://(?:www\.)?(?:fxtwitter|vxtwitter|fixupx|fixvx|mobile\.twitter|twitter)\.com""", RegexOption.IGNORE_CASE), "://x.com")
 
     fun tweetId(url: String): String? = tweetRegex.find(url)?.groupValues?.get(1)
+
+    private val igRegex = Regex("""instagram\.com/(?:[^/?#]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+
+    fun igShortcode(url: String): String? = igRegex.find(url)?.groupValues?.get(1)
 }

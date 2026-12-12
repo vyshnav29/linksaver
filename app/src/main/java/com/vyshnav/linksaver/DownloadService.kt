@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -34,6 +35,7 @@ class DownloadService : Service() {
         private const val CH_PROGRESS = "progress"
         private const val CH_DONE = "done"
         private const val FG_ID = 1
+        private const val IG_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
         @Volatile private var initialised = false
@@ -133,15 +135,37 @@ class DownloadService : Service() {
         val dir = File(cacheDir, "dl/${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val tweetId = Links.tweetId(url)
+            val igCode = Links.igShortcode(url)
             var needYtdlp = true
+            var igVideoFallback = emptyList<String>()
+            // yt-dlp only fetches videos, so photos are grabbed directly in full size.
             if (tweetId != null) {
-                // Photos aren't handled by yt-dlp, so grab them in original size from the tweet's data.
                 needYtdlp = grabTweetPhotos(tweetId, dir)
+            } else if (igCode != null) {
+                val items = try { progress("Reading post…", -1); igItems(igCode) } catch (_: Exception) { emptyList() }
+                if (items.isNotEmpty()) {
+                    val photos = items.filter { !it.isVideo }
+                    photos.forEachIndexed { i, p ->
+                        progress("Downloading photo ${i + 1}/${photos.size}…", -1)
+                        val ext = p.url.substringBefore('?').substringAfterLast('.', "jpg").takeIf { it.length in 3..4 } ?: "jpg"
+                        httpToFile(p.url, File(dir, "ig_${igCode}_${i + 1}.$ext"), IG_UA)
+                    }
+                    val videos = items.filter { it.isVideo }
+                    needYtdlp = videos.isNotEmpty()
+                    igVideoFallback = videos.map { it.url }.filter { it.isNotBlank() }
+                }
             }
             if (needYtdlp) {
                 try {
                     runYtdlp(url, dir)
                 } catch (e: Exception) {
+                    // Fallback: the post's own video links (good quality, sometimes not the very highest).
+                    igVideoFallback.forEachIndexed { i, v ->
+                        try {
+                            progress("Downloading video ${i + 1}/${igVideoFallback.size}…", -1)
+                            httpToFile(v, File(dir, "ig_${igCode}_v${i + 1}.mp4"), IG_UA)
+                        } catch (_: Exception) {}
+                    }
                     if (mediaFiles(dir).isEmpty()) throw e
                 }
             }
@@ -211,6 +235,87 @@ class DownloadService : Service() {
                 it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif")
         }?.sortedBy { it.name } ?: emptyList()
 
+    // ---------- instagram ----------
+
+    private data class IgItem(val isVideo: Boolean, val url: String)
+
+    /** All photos/videos in a post (carousels included), each at the largest size Instagram has. */
+    private fun igItems(code: String): List<IgItem> {
+        val media = try { igGraphql(code) } catch (_: Exception) { null }
+            ?: try { igEmbed(code) } catch (_: Exception) { null }
+            ?: return emptyList()
+        val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+        val nodes = if (edges != null && edges.length() > 0)
+            (0 until edges.length()).mapNotNull { edges.getJSONObject(it).optJSONObject("node") }
+        else listOf(media)
+        return nodes.mapNotNull { n ->
+            if (n.optBoolean("is_video")) IgItem(true, n.optString("video_url"))
+            else bestIgImage(n)?.let { IgItem(false, it) }
+        }
+    }
+
+    private fun bestIgImage(n: JSONObject): String? {
+        var best: String? = null
+        var bestW = -1
+        n.optJSONArray("display_resources")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val r = arr.getJSONObject(i)
+                val w = r.optInt("config_width", 0)
+                if (w > bestW && r.optString("src").isNotBlank()) { bestW = w; best = r.optString("src") }
+            }
+        }
+        val dims = n.optJSONObject("dimensions")?.optInt("width", 0) ?: 0
+        val display = n.optString("display_url")
+        // display_url is the full-size original; prefer it unless a listed size is bigger.
+        if (display.isNotBlank() && (best == null || dims >= bestW)) best = display
+        return best
+    }
+
+    private fun igGraphql(code: String): JSONObject? {
+        val vars = JSONObject()
+            .put("shortcode", code)
+            .put("fetch_tagged_user_count", JSONObject.NULL)
+            .put("hoisted_comment_id", JSONObject.NULL)
+            .put("hoisted_reply_id", JSONObject.NULL)
+        val body = "av=0&__d=www&__user=0&__a=1&__comet_req=7&lsd=AVqbxe3J_YA&jazoest=2957" +
+            "&fb_api_caller_class=RelayModern&fb_api_req_friendly_name=PolarisPostActionLoadPostQueryQuery" +
+            "&server_timestamps=true&doc_id=8845758582119845&variables=" + URLEncoder.encode(vars.toString(), "UTF-8")
+        val c = open("https://www.instagram.com/graphql/query", IG_UA)
+        try {
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            c.setRequestProperty("X-IG-App-ID", "936619743392459")
+            c.setRequestProperty("X-FB-LSD", "AVqbxe3J_YA")
+            c.setRequestProperty("X-ASBD-ID", "129477")
+            c.setRequestProperty("X-FB-Friendly-Name", "PolarisPostActionLoadPostQueryQuery")
+            c.setRequestProperty("Sec-Fetch-Site", "same-origin")
+            c.setRequestProperty("Origin", "https://www.instagram.com")
+            c.setRequestProperty("Referer", "https://www.instagram.com/p/$code/")
+            c.outputStream.use { it.write(body.toByteArray()) }
+            if (c.responseCode !in 200..299) return null
+            val text = c.inputStream.bufferedReader().readText()
+            return JSONObject(text).optJSONObject("data")?.optJSONObject("xdt_shortcode_media")
+        } finally { c.disconnect() }
+    }
+
+    /** Fallback: the public embed page carries the same post data. */
+    private fun igEmbed(code: String): JSONObject? {
+        val html = httpText("https://www.instagram.com/p/$code/embed/captioned/", IG_UA)
+        Regex("\"contextJSON\":\"((?:\\\\.|[^\"\\\\])*)\"").find(html)?.let { m ->
+            val json = JSONObject("{\"v\":\"" + m.groupValues[1] + "\"}").getString("v")
+            val media = JSONObject(json).optJSONObject("gql_data")?.optJSONObject("shortcode_media")
+            if (media != null) return media
+        }
+        // Last resort: the single image shown in the embed, largest srcset entry.
+        val img = Regex("class=\"EmbeddedMediaImage\"[^>]*").find(html)?.value ?: return null
+        val srcset = Regex("srcset=\"([^\"]+)\"").find(img)?.groupValues?.get(1)
+        val src = srcset?.split(",")?.map { it.trim().split(" ") }
+            ?.maxByOrNull { it.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0 }?.firstOrNull()
+            ?: Regex("src=\"([^\"]+)\"").find(img)?.groupValues?.get(1) ?: return null
+        return JSONObject().put("is_video", false).put("display_url", src.replace("&amp;", "&"))
+    }
+
     // ---------- saving ----------
 
     private fun saveToGallery(f: File): Pair<Uri, String> {
@@ -247,24 +352,24 @@ class DownloadService : Service() {
 
     // ---------- http ----------
 
-    private fun open(url: String): HttpURLConnection =
+    private fun open(url: String, ua: String = UA): HttpURLConnection =
         (URL(url).openConnection() as HttpURLConnection).apply {
-            setRequestProperty("User-Agent", UA)
+            setRequestProperty("User-Agent", ua)
             connectTimeout = 15000
             readTimeout = 30000
             instanceFollowRedirects = true
         }
 
-    private fun httpText(url: String): String {
-        val c = open(url)
+    private fun httpText(url: String, ua: String = UA): String {
+        val c = open(url, ua)
         try {
             if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
             return c.inputStream.bufferedReader().readText()
         } finally { c.disconnect() }
     }
 
-    private fun httpToFile(url: String, dest: File) {
-        val c = open(url)
+    private fun httpToFile(url: String, dest: File, ua: String = UA) {
+        val c = open(url, ua)
         try {
             if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
             c.inputStream.use { inp -> dest.outputStream().use { inp.copyTo(it) } }
