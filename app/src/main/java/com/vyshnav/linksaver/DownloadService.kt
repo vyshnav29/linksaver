@@ -19,6 +19,7 @@ import android.widget.Toast
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -36,6 +37,7 @@ class DownloadService : Service() {
         private const val CH_DONE = "done"
         private const val FG_ID = 1
         private const val IG_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private const val REDDIT_UA = "android:com.vyshnav.linksaver:v1.0 (personal downloader)"
         private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
         @Volatile private var initialised = false
@@ -132,16 +134,30 @@ class DownloadService : Service() {
     private fun download(rawUrl: String) {
         var url = Links.normalize(rawUrl)
         if (url.contains("instagram.com/share/", ignoreCase = true)) url = try { resolveRedirect(url) } catch (_: Exception) { url }
+        if (Links.isRedditShare(url)) url = try { resolveRedirect(url, REDDIT_UA) } catch (_: Exception) { url }
         say("Link: $url")
         val dir = File(cacheDir, "dl/${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val tweetId = Links.tweetId(url)
             val igCode = Links.igShortcode(url)
+            val redditId = Links.redditId(url)
             var needYtdlp = true
+            var ytUrl = if (igCode != null) "https://www.instagram.com/p/$igCode/" else url
             var igVideoFallback = emptyList<String>()
             // yt-dlp only fetches videos, so photos are grabbed directly in full size.
             if (tweetId != null) {
                 needYtdlp = grabTweetPhotos(tweetId, dir)
+            } else if (redditId != null) {
+                try {
+                    val r = grabReddit(redditId, dir)
+                    needYtdlp = r.needYtdlp
+                    ytUrl = r.ytUrl
+                    igVideoFallback = listOfNotNull(r.fallbackVideo?.takeIf { it.isNotBlank() })
+                } catch (e: NoMediaException) {
+                    throw e
+                } catch (e: Exception) {
+                    say("Reddit post info failed: ${e.message}")
+                }
             } else if (igCode != null) {
                 progress("Reading post…", -1)
                 val postUrl = "https://www.instagram.com/p/$igCode/"
@@ -165,13 +181,13 @@ class DownloadService : Service() {
             }
             if (needYtdlp) {
                 try {
-                    runYtdlp(if (igCode != null) "https://www.instagram.com/p/$igCode/" else url, dir)
+                    runYtdlp(ytUrl, dir)
                 } catch (e: Exception) {
                     // Fallback: the post's own video links (good quality, sometimes not the very highest).
                     igVideoFallback.forEachIndexed { i, v ->
                         try {
                             progress("Downloading video ${i + 1}/${igVideoFallback.size}…", -1)
-                            httpToFile(v, File(dir, "ig_${igCode}_v${i + 1}.mp4"), IG_UA)
+                            httpToFile(v, File(dir, "${igCode ?: redditId ?: "video"}_v${i + 1}.mp4"), if (igCode != null) IG_UA else REDDIT_UA)
                         } catch (_: Exception) {}
                     }
                     if (mediaFiles(dir).isEmpty()) throw e
@@ -244,6 +260,80 @@ class DownloadService : Service() {
             it.isFile && it.length() > 0 &&
                 it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif")
         }?.sortedBy { it.name } ?: emptyList()
+
+    // ---------- reddit ----------
+
+    class NoMediaException(msg: String) : Exception(msg)
+    private data class RedditResult(val needYtdlp: Boolean, val ytUrl: String, val fallbackVideo: String?)
+
+    private val imageExt = Regex("""\.(jpe?g|png|gif|webp)(?:\?|$)""", RegexOption.IGNORE_CASE)
+
+    /** Downloads Reddit images/galleries itself (originals from i.redd.it); tells the caller if yt-dlp is needed for video. */
+    private fun grabReddit(id: String, dir: File): RedditResult {
+        progress("Reading post…", -1)
+        val arr = JSONArray(httpText("https://www.reddit.com/comments/$id.json?raw_json=1", REDDIT_UA))
+        var post = arr.getJSONObject(0).getJSONObject("data").getJSONArray("children").getJSONObject(0).getJSONObject("data")
+        post.optJSONArray("crosspost_parent_list")?.optJSONObject(0)?.let { post = it }
+        val permalink = "https://www.reddit.com" + post.optString("permalink")
+
+        // Gallery: every image at original size.
+        val meta = post.optJSONObject("media_metadata")
+        val items = post.optJSONObject("gallery_data")?.optJSONArray("items")
+        if (meta != null && items != null && items.length() > 0) {
+            var n = 0
+            for (i in 0 until items.length()) {
+                val mediaId = items.getJSONObject(i).optString("media_id")
+                val m = meta.optJSONObject(mediaId) ?: continue
+                val src = m.optJSONObject("s") ?: JSONObject()
+                progress("Downloading ${i + 1}/${items.length()}…", -1)
+                try {
+                    if (m.optString("e") == "AnimatedImage") {
+                        val mp4 = src.optString("mp4")
+                        if (mp4.isNotBlank()) httpToFile(mp4, File(dir, "reddit_${id}_${i + 1}.mp4"), REDDIT_UA)
+                        else httpToFile(src.optString("gif"), File(dir, "reddit_${id}_${i + 1}.gif"), REDDIT_UA)
+                    } else {
+                        val ext = m.optString("m", "image/jpg").substringAfter('/').let { if (it == "jpeg") "jpg" else it }
+                        val dest = File(dir, "reddit_${id}_${i + 1}.$ext")
+                        try {
+                            httpToFile("https://i.redd.it/$mediaId.$ext", dest, REDDIT_UA)
+                        } catch (_: Exception) {
+                            httpToFile(src.optString("u"), dest, REDDIT_UA)
+                        }
+                    }
+                    n++
+                } catch (e: Exception) {
+                    say("Skipped item ${i + 1}: ${e.message}")
+                }
+            }
+            if (n == 0) throw IllegalStateException("Couldn't download the gallery images")
+            return RedditResult(false, permalink, null)
+        }
+
+        // Reddit-hosted video (yt-dlp merges the separate audio track).
+        if (post.optBoolean("is_video")) {
+            val fb = post.optJSONObject("media")?.optJSONObject("reddit_video")?.optString("fallback_url")
+                ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")?.optString("fallback_url")
+            return RedditResult(true, permalink, fb)
+        }
+
+        val link = post.optString("url_overridden_by_dest").ifBlank { post.optString("url") }
+
+        // Single image or gif.
+        if (imageExt.containsMatchIn(link)) {
+            val ext = imageExt.find(link)!!.groupValues[1].lowercase().let { if (it == "jpeg") "jpg" else it }
+            progress("Downloading image…", -1)
+            httpToFile(link, File(dir, "reddit_${id}.$ext"), REDDIT_UA)
+            return RedditResult(false, permalink, null)
+        }
+
+        // Text-only post.
+        if (link.isBlank() || link.contains("reddit.com/r/") && link.contains("/comments/")) {
+            throw NoMediaException("This Reddit post has no photo or video")
+        }
+
+        // Linked elsewhere (imgur, redgifs, youtube, streamable…): let yt-dlp handle it.
+        return RedditResult(true, link, null)
+    }
 
     // ---------- instagram ----------
 
@@ -405,8 +495,8 @@ class DownloadService : Service() {
             instanceFollowRedirects = true
         }
 
-    private fun resolveRedirect(url: String): String {
-        val c = open(url, IG_UA)
+    private fun resolveRedirect(url: String, ua: String = IG_UA): String {
+        val c = open(url, ua)
         try { c.responseCode; return c.url.toString() } finally { c.disconnect() }
     }
 

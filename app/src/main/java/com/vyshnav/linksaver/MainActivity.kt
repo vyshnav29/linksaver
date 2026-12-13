@@ -26,7 +26,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.download).setOnClickListener {
             val url = Links.extract(urlBox.text.toString())
             if (url == null) {
-                Toast.makeText(this, "Paste an Instagram or X link first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Paste an Instagram, X or Reddit link first", Toast.LENGTH_SHORT).show()
             } else {
                 DownloadService.start(this, url)
                 urlBox.setText("")
