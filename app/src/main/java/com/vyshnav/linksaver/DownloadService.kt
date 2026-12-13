@@ -84,6 +84,8 @@ class DownloadService : Service() {
                 if (update) runUpdate() else download(url!!)
             } catch (t: Throwable) {
                 val msg = friendlyError(t)
+                val raw = t.message?.lines()?.lastOrNull { it.contains("ERROR") }?.trim()
+                if (raw != null && !msg.contains(raw.removePrefix("ERROR:").trim().take(40))) say("Details: ${raw.take(250)}")
                 say("Failed: $msg")
                 doneNotif("Download failed", msg, null)
             } finally {
@@ -134,7 +136,7 @@ class DownloadService : Service() {
     private fun download(rawUrl: String) {
         var url = Links.normalize(rawUrl)
         if (url.contains("instagram.com/share/", ignoreCase = true)) url = try { resolveRedirect(url) } catch (_: Exception) { url }
-        if (Links.isRedditShare(url)) url = try { resolveRedirect(url, REDDIT_UA) } catch (_: Exception) { url }
+        if (Links.isRedditShare(url)) url = try { resolveRedirect(url, RedditLoginActivity.userAgent(this)) } catch (_: Exception) { url }
         say("Link: $url")
         val dir = File(cacheDir, "dl/${System.currentTimeMillis()}").apply { mkdirs() }
         try {
@@ -155,8 +157,6 @@ class DownloadService : Service() {
                     igVideoFallback = listOfNotNull(r.fallbackVideo?.takeIf { it.isNotBlank() })
                 } catch (e: NoMediaException) {
                     throw e
-                } catch (e: Exception) {
-                    say("Reddit post info failed: ${e.message}")
                 }
             } else if (igCode != null) {
                 progress("Reading post…", -1)
@@ -271,7 +271,14 @@ class DownloadService : Service() {
     /** Downloads Reddit images/galleries itself (originals from i.redd.it); tells the caller if yt-dlp is needed for video. */
     private fun grabReddit(id: String, dir: File): RedditResult {
         progress("Reading post…", -1)
-        val arr = JSONArray(httpText("https://www.reddit.com/comments/$id.json?raw_json=1", REDDIT_UA))
+        val arr = try {
+            JSONArray(redditGet("https://www.reddit.com/comments/$id.json?raw_json=1"))
+        } catch (e: NoMediaException) {
+            throw e
+        } catch (e: Exception) {
+            say("Reddit data blocked (${e.message}); trying the web page…")
+            return grabRedditHtml(id, dir)
+        }
         var post = arr.getJSONObject(0).getJSONObject("data").getJSONArray("children").getJSONObject(0).getJSONObject("data")
         post.optJSONArray("crosspost_parent_list")?.optJSONObject(0)?.let { post = it }
         val permalink = "https://www.reddit.com" + post.optString("permalink")
@@ -311,9 +318,13 @@ class DownloadService : Service() {
 
         // Reddit-hosted video (yt-dlp merges the separate audio track).
         if (post.optBoolean("is_video")) {
-            val fb = post.optJSONObject("media")?.optJSONObject("reddit_video")?.optString("fallback_url")
-                ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")?.optString("fallback_url")
-            return RedditResult(true, permalink, fb)
+            val rv = post.optJSONObject("media")?.optJSONObject("reddit_video")
+                ?: post.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+            val vId = Regex("""v\.redd\.it/([A-Za-z0-9]+)""").find(post.optString("url"))?.groupValues?.get(1)
+            // The HLS playlist on v.redd.it has every quality plus the audio track, and isn't behind Reddit's block.
+            val hls = rv?.optString("hls_url")?.takeIf { it.isNotBlank() }
+                ?: vId?.let { "https://v.redd.it/$it/HLSPlaylist.m3u8" }
+            return RedditResult(true, hls ?: permalink, rv?.optString("fallback_url"))
         }
 
         val link = post.optString("url_overridden_by_dest").ifBlank { post.optString("url") }
@@ -333,6 +344,60 @@ class DownloadService : Service() {
 
         // Linked elsewhere (imgur, redgifs, youtube, streamable…): let yt-dlp handle it.
         return RedditResult(true, link, null)
+    }
+
+    /** Login-free fallback: read the old Reddit web page for the post's media link. */
+    private fun grabRedditHtml(id: String, dir: File): RedditResult {
+        val page = try {
+            redditGet("https://old.reddit.com/comments/$id/")
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                if (RedditLoginActivity.isLoggedIn(this)) "Reddit blocked the request (${e.message}). Try again in a bit."
+                else "Reddit now blocks downloads unless you're logged in. Open LinkSaver and tap \"Log in to Reddit\" (one time)."
+            )
+        }
+        val thing = Regex("""<div[^>]*id="thing_t3_$id"[^>]*>""").find(page)?.value
+            ?: throw IllegalStateException("Couldn't read the Reddit post. Tap \"Log in to Reddit\" in LinkSaver and try again.")
+        val link = Regex("""data-url="([^"]+)"""").find(thing)?.groupValues?.get(1)?.replace("&amp;", "&").orEmpty()
+        val area = page.substring(page.indexOf(thing)).substringBefore("commentarea")
+
+        // Gallery: collect each image id in order and fetch originals from i.redd.it.
+        if (link.contains("/gallery/")) {
+            val ids = Regex("""(?:preview|i)\.redd\.it/([A-Za-z0-9]+)\.(jpe?g|png|gif|webp)""").findAll(area)
+                .map { it.groupValues[1] to it.groupValues[2].lowercase().let { e -> if (e == "jpeg") "jpg" else e } }
+                .distinctBy { it.first }.toList()
+            if (ids.isEmpty()) throw IllegalStateException("Couldn't find the gallery images. Try logging in to Reddit in LinkSaver.")
+            ids.forEachIndexed { i, (mid, ext) ->
+                progress("Downloading ${i + 1}/${ids.size}…", -1)
+                try { httpToFile("https://i.redd.it/$mid.$ext", File(dir, "reddit_${id}_${i + 1}.$ext"), REDDIT_UA) }
+                catch (e: Exception) { say("Skipped item ${i + 1}: ${e.message}") }
+            }
+            return RedditResult(false, link, null)
+        }
+        Regex("""v\.redd\.it/([A-Za-z0-9]+)""").find(link)?.let {
+            return RedditResult(true, "https://v.redd.it/${it.groupValues[1]}/HLSPlaylist.m3u8", null)
+        }
+        if (imageExt.containsMatchIn(link)) {
+            val ext = imageExt.find(link)!!.groupValues[1].lowercase().let { if (it == "jpeg") "jpg" else it }
+            progress("Downloading image…", -1)
+            httpToFile(link, File(dir, "reddit_${id}.$ext"), REDDIT_UA)
+            return RedditResult(false, link, null)
+        }
+        if (link.isBlank() || link.contains("/comments/")) throw NoMediaException("This Reddit post has no photo or video")
+        return RedditResult(true, link, null)
+    }
+
+    /** GET a reddit.com page as the logged-in user when available. */
+    private fun redditGet(url: String): String {
+        val c = open(url, RedditLoginActivity.userAgent(this))
+        try {
+            RedditLoginActivity.cookie(this)?.let { c.setRequestProperty("Cookie", it) }
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
+            val text = c.inputStream.bufferedReader().readText()
+            if (text.contains("blocked by network security", ignoreCase = true)) throw IllegalStateException("blocked")
+            return text
+        } finally { c.disconnect() }
     }
 
     // ---------- instagram ----------
@@ -519,14 +584,22 @@ class DownloadService : Service() {
     // ---------- ui helpers ----------
 
     private fun friendlyError(t: Throwable): String {
-        val raw = (t.message ?: t.javaClass.simpleName).lines().map { it.trim() }.lastOrNull { it.startsWith("ERROR") } ?: (t.message ?: "Unknown error")
-        val m = raw.lowercase()
+        val full = t.message ?: t.javaClass.simpleName
+        val ytErr = full.lines().map { it.trim() }.lastOrNull { it.startsWith("ERROR") }
+            ?: return full.lines().firstOrNull { it.isNotBlank() }?.take(300) ?: "Unknown error" // our own message
+        val m = ytErr.lowercase()
+        val site = when {
+            "instagram" in m -> "Instagram"
+            "reddit" in m -> "Reddit"
+            "twitter" in m || "x.com" in m -> "X"
+            else -> "The site"
+        }
         return when {
             "login" in m || "cookies" in m || "rate-limit" in m || "private" in m ->
-                "This post needs an Instagram login (private account or Instagram is limiting). Public posts usually work — try again later."
+                "$site wants a login for this post (private, or $site is limiting downloads). Public posts usually work — try again later."
             "no video" in m -> "No video found in that post."
-            "unable to resolve host" in m || "network" in m -> "No internet connection."
-            else -> raw.removePrefix("ERROR:").trim().take(300)
+            "unable to resolve host" in m || "network is unreachable" in m -> "No internet connection."
+            else -> ytErr.removePrefix("ERROR:").trim().take(300)
         }
     }
 

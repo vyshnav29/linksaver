@@ -33,6 +33,15 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Downloading…", Toast.LENGTH_SHORT).show()
             }
         }
+        findViewById<Button>(R.id.reddit).setOnClickListener {
+            if (RedditLoginActivity.isLoggedIn(this)) {
+                RedditLoginActivity.logout(this)
+                Toast.makeText(this, "Logged out of Reddit", Toast.LENGTH_SHORT).show()
+                updateRedditButton()
+            } else {
+                startActivity(android.content.Intent(this, RedditLoginActivity::class.java))
+            }
+        }
         findViewById<Button>(R.id.update).setOnClickListener {
             DownloadService.updateEngine(this)
             Toast.makeText(this, "Updating…", Toast.LENGTH_SHORT).show()
@@ -48,6 +57,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         renderLog()
+        updateRedditButton()
         DownloadService.onLog = { renderLog() }
     }
 
@@ -69,6 +79,11 @@ class MainActivity : Activity() {
         val url = Links.extract(text)
         if (url != null && (force || Links.isSupported(url))) urlBox.setText(url)
         else if (force) Toast.makeText(this, "No link on the clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun updateRedditButton() {
+        findViewById<Button>(R.id.reddit).text =
+            if (RedditLoginActivity.isLoggedIn(this)) "Reddit: logged in ✓ (tap to log out)" else "Log in to Reddit"
     }
 
     private fun renderLog() {
