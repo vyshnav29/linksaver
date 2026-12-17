@@ -33,6 +33,15 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Downloading…", Toast.LENGTH_SHORT).show()
             }
         }
+        findViewById<Button>(R.id.instagram).setOnClickListener {
+            if (InstagramLoginActivity.isLoggedIn(this)) {
+                InstagramLoginActivity.logout(this)
+                Toast.makeText(this, "Logged out of Instagram", Toast.LENGTH_SHORT).show()
+                updateRedditButton()
+            } else {
+                startActivity(android.content.Intent(this, InstagramLoginActivity::class.java))
+            }
+        }
         findViewById<Button>(R.id.reddit).setOnClickListener {
             if (RedditLoginActivity.isLoggedIn(this)) {
                 RedditLoginActivity.logout(this)
@@ -84,6 +93,8 @@ class MainActivity : Activity() {
     private fun updateRedditButton() {
         findViewById<Button>(R.id.reddit).text =
             if (RedditLoginActivity.isLoggedIn(this)) "Reddit: logged in ✓ (tap to log out)" else "Log in to Reddit"
+        findViewById<Button>(R.id.instagram).text =
+            if (InstagramLoginActivity.isLoggedIn(this)) "Instagram: logged in ✓ (tap to log out)" else "Log in to Instagram"
     }
 
     private fun renderLog() {

@@ -40,6 +40,11 @@
         </activity>
 
         <activity
+            android:name=".InstagramLoginActivity"
+            android:exported="false"
+            android:label="Log in to Instagram" />
+
+        <activity
             android:name=".RedditLoginActivity"
             android:exported="false"
             android:label="Log in to Reddit" />

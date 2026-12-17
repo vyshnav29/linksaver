@@ -83,6 +83,13 @@
         android:textSize="12sp" />
 
     <Button
+        android:id="@+id/instagram"
+        style="?android:attr/borderlessButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Log in to Instagram" />
+
+    <Button
         android:id="@+id/reddit"
         style="?android:attr/borderlessButtonStyle"
         android:layout_width="wrap_content"

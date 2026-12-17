@@ -161,7 +161,14 @@ class DownloadService : Service() {
             } else if (igCode != null) {
                 progress("Reading post…", -1)
                 val postUrl = "https://www.instagram.com/p/$igCode/"
-                var items = try { ytdlpItems(postUrl) } catch (e: Exception) { say("Post info (yt-dlp) failed: ${friendlyError(e)}"); emptyList() }
+                var items = emptyList<IgItem>()
+                // Best source: Instagram's own app API, as the logged-in user (every slide, largest size).
+                if (InstagramLoginActivity.isLoggedIn(this)) {
+                    items = try { igApiItems(igCode) } catch (e: Exception) { say("Instagram (logged in) failed: ${e.message}"); emptyList() }
+                }
+                if (items.isEmpty()) {
+                    items = try { ytdlpItems(postUrl) } catch (e: Exception) { say("Post info (yt-dlp) failed: ${friendlyError(e)}"); emptyList() }
+                }
                 if (items.none { !it.isVideo }) {
                     val direct = try { igItems(igCode) } catch (e: Exception) { emptyList() }
                     if (direct.any { !it.isVideo } || items.isEmpty()) items = direct
@@ -236,6 +243,7 @@ class DownloadService : Service() {
 
     private fun runYtdlp(url: String, dir: File) {
         val req = YoutubeDLRequest(url).apply {
+            igCookies(url)?.let { addOption("--cookies", it) }
             addOption("-f", "bv*+ba/b")                       // best video + best audio, else best single file
             addOption("-S", "res,fps,br")                     // prefer highest resolution, then bitrate
             addOption("--merge-output-format", "mp4")
@@ -422,6 +430,7 @@ class DownloadService : Service() {
     /** Asks yt-dlp for the post's details (it keeps up with Instagram changes) and lists every slide. */
     private fun ytdlpItems(url: String): List<IgItem> {
         val req = YoutubeDLRequest(url).apply {
+            igCookies(url)?.let { addOption("--cookies", it) }
             addOption("-J")
             addOption("--ignore-no-formats-error")
             addOption("-i")
@@ -450,6 +459,63 @@ class DownloadService : Service() {
                 (best ?: e.optString("thumbnail")).takeIf { it.isNotBlank() }?.let { IgItem(false, it) }
             }
         }
+    }
+
+    private fun igCookies(url: String): String? =
+        if (url.contains("instagram.com") && InstagramLoginActivity.isLoggedIn(this))
+            InstagramLoginActivity.cookieFile(this)?.absolutePath else null
+
+    /** Instagram post codes are the media id written in a base-64 alphabet. */
+    private fun igMediaId(code: String): String {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        var n = java.math.BigInteger.ZERO
+        val sixtyFour = java.math.BigInteger.valueOf(64)
+        for (ch in code.take(11)) {
+            val v = alphabet.indexOf(ch)
+            require(v >= 0) { "bad post code" }
+            n = n.multiply(sixtyFour).add(java.math.BigInteger.valueOf(v.toLong()))
+        }
+        return n.toString()
+    }
+
+    /** Every slide of the post via Instagram's app API, using the saved login. */
+    private fun igApiItems(code: String): List<IgItem> {
+        val c = open("https://www.instagram.com/api/v1/media/${igMediaId(code)}/info/", InstagramLoginActivity.userAgent(this))
+        val text = try {
+            InstagramLoginActivity.cookie(this)?.let { c.setRequestProperty("Cookie", it) }
+            InstagramLoginActivity.csrf(this)?.let { c.setRequestProperty("X-CSRFToken", it) }
+            c.setRequestProperty("X-IG-App-ID", "936619743392459")
+            c.setRequestProperty("X-ASBD-ID", "129477")
+            c.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+            c.setRequestProperty("Referer", "https://www.instagram.com/p/$code/")
+            if (c.responseCode == 401 || c.responseCode == 403) throw IllegalStateException("login expired — log in to Instagram again in LinkSaver")
+            if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
+            c.inputStream.bufferedReader().readText()
+        } finally { c.disconnect() }
+        val item = JSONObject(text).optJSONArray("items")?.optJSONObject(0) ?: throw IllegalStateException("post not found")
+        val slides = item.optJSONArray("carousel_media")
+        val nodes = if (slides != null && slides.length() > 0) (0 until slides.length()).map { slides.getJSONObject(it) } else listOf(item)
+        return nodes.mapNotNull { n ->
+            val videos = n.optJSONArray("video_versions")
+            if (n.optInt("media_type") == 2 || (videos != null && videos.length() > 0)) {
+                IgItem(true, largest(videos)?.optString("url").orEmpty())
+            } else {
+                largest(n.optJSONObject("image_versions2")?.optJSONArray("candidates"))?.optString("url")
+                    ?.takeIf { it.isNotBlank() }?.let { IgItem(false, it) }
+            }
+        }
+    }
+
+    private fun largest(arr: org.json.JSONArray?): JSONObject? {
+        if (arr == null) return null
+        var best: JSONObject? = null
+        var bestPx = -1L
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val px = o.optLong("width", 0) * o.optLong("height", 0)
+            if (px > bestPx) { bestPx = px; best = o }
+        }
+        return best
     }
 
     private fun bestIgImage(n: JSONObject): String? {
